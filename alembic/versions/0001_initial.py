@@ -33,6 +33,7 @@ def upgrade() -> None:
         "tags",
         sa.Column("id", sa.Integer(), nullable=False),
         sa.Column("name", sa.String(length=64), nullable=False),
+        sa.Column("color", sa.String(length=7), nullable=False, server_default="#1f2937"),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(op.f("ix_tags_id"), "tags", ["id"], unique=False)

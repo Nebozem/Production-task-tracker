@@ -1,7 +1,21 @@
-import { useEffect, useMemo, useState } from 'react'
-import type { Dispatch, FormEvent, ReactNode, SetStateAction, WheelEvent } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { Dispatch, DragEvent, FormEvent, ReactNode, SetStateAction, WheelEvent } from 'react'
 import './App.css'
 import yafiImage from './assets/YAFI.webp'
+import { MonthCalendar } from './calendar/MonthCalendar'
+import {
+  addMonths,
+  buildMonthGridDates,
+  dateKey,
+  dateRangeLabel,
+  DAY_MS,
+  monthLabel,
+  startOfMonth,
+  startOfWeek,
+  toDateOnly,
+} from './calendar/dateUtils'
+import { useCalendarPan } from './calendar/useCalendarPan'
+import { generateTagColor, getTextColorForBackground } from './utils/tagColors'
 
 type Task = {
   id: number
@@ -46,39 +60,14 @@ type CalendarLane = {
   colEnd: number
 }
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000'
-const DAY_MS = 24 * 60 * 60 * 1000
+const API_BASE_URL = import.meta.env.VITE_API_URL ?? ''
+const AUTH_STORAGE_KEY = 'yafi-task-tracker-auth'
+const USER_PASSWORD_MIN_LENGTH = 6
 
-const generateTagColor = (name: string): string => {
-  const colors = [
-    '#1f2937', // slate-800 (dark blue-gray)
-    '#991b1b', // red-900
-    '#7c2d12', // orange-900
-    '#78350f', // amber-900
-    '#15803d', // green-800
-    '#0f766e', // teal-800
-    '#0c4a6e', // sky-900
-    '#1e3a8a', // blue-900
-    '#4c1d95', // violet-900
-    '#831843', // rose-900
-    '#4b5563', // slate-700
-  ]
-  let hash = 0
-  for (let i = 0; i < name.length; i++) {
-    hash = name.charCodeAt(i) + ((hash << 5) - hash)
-  }
-  return colors[Math.abs(hash) % colors.length]
-}
+type CalendarMode = 'week' | 'month'
 
-const getTextColorForBackground = (bgColorHex: string): string => {
-  const hex = bgColorHex.replace('#', '')
-  const r = parseInt(hex.substring(0, 2), 16)
-  const g = parseInt(hex.substring(2, 4), 16)
-  const b = parseInt(hex.substring(4, 6), 16)
-  const brightness = (r * 299 + g * 587 + b * 114) / 1000
-  return brightness < 128 ? '#ffffff' : '#000000'
-}
-const VISIBLE_DAYS = 6
+const DEFAULT_VISIBLE_DAYS = 6
+
 const STATUS_LABELS: Record<Task['status'], string> = {
   todo: 'К выполнению',
   in_progress: 'В работе',
@@ -91,17 +80,21 @@ const PRIORITY_LABELS: Record<Task['priority'], string> = {
   high: 'Высокий',
 }
 
-function startOfWeek(date: Date) {
-  const normalized = new Date(date.getFullYear(), date.getMonth(), date.getDate())
-  const shift = (normalized.getDay() + 6) % 7
-  return new Date(normalized.getTime() - shift * DAY_MS)
+function normalizeDate(date: Date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate())
 }
 
-function toDateOnly(value: string | null) {
-  if (!value) return null
-  const [datePart] = value.split('T')
-  const [year, month, day] = datePart.split('-').map(Number)
-  return new Date(year, month - 1, day)
+function daysBetween(start: Date, end: Date) {
+  return Math.round((normalizeDate(end).getTime() - normalizeDate(start).getTime()) / DAY_MS)
+}
+
+function clampTaskDuration(task: Task, targetDate: Date) {
+  const startsAt = toDateOnly(task.starts_at) ?? new Date(targetDate)
+  const deadlineAt = toDateOnly(task.deadline) ?? startsAt
+  const durationDays = Math.max(0, daysBetween(startsAt, deadlineAt))
+  const newStart = new Date(targetDate)
+  const newEnd = new Date(newStart.getTime() + durationDays * DAY_MS)
+  return { starts_at: `${newStart.toISOString().slice(0, 10)}T09:00:00`, deadline: `${newEnd.toISOString().slice(0, 10)}T18:00:00` }
 }
 
 function formatDateTime(value: string | null) {
@@ -119,6 +112,14 @@ function toInputDateTime(value: string | null) {
   const date = new Date(value)
   const offset = date.getTimezoneOffset()
   return new Date(date.getTime() - offset * 60_000).toISOString().slice(0, 16)
+}
+
+function dateOnlyToStartsAt(date: string) {
+  return `${date}T09:00:00`
+}
+
+function dateOnlyToDeadline(date: string) {
+  return `${date}T18:00:00`
 }
 
 function Field({
@@ -160,10 +161,12 @@ function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null)
   const [commentText, setCommentText] = useState('')
   const [windowStart, setWindowStart] = useState(() => startOfWeek(new Date()))
+  const [calendarVisibleDays] = useState(DEFAULT_VISIBLE_DAYS)
   const [showCreateUser, setShowCreateUser] = useState(false)
   const [showCreateTask, setShowCreateTask] = useState(false)
   const [showTagsMenu, setShowTagsMenu] = useState(false)
   const [showAdminPanel, setShowAdminPanel] = useState(false)
+  const [calendarMode, setCalendarMode] = useState<CalendarMode>('week')
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [editTaskTitle, setEditTaskTitle] = useState('')
@@ -174,6 +177,9 @@ function App() {
   const [editTaskTagNames, setEditTaskTagNames] = useState<string[]>([])
   const [editTaskStatus, setEditTaskStatus] = useState<Task['status']>('todo')
   const [editTaskPriority, setEditTaskPriority] = useState<Task['priority']>('medium')
+  const calendarScrollRef = useRef<HTMLDivElement>(null)
+
+  useCalendarPan(calendarScrollRef, Boolean(auth))
 
   const apiFetch = async (path: string, options: RequestInit = {}) => {
     const headers = new Headers(options.headers)
@@ -181,11 +187,36 @@ function App() {
     return fetch(`${API_BASE_URL}${path}`, { ...options, headers })
   }
 
-  const windowEnd = new Date(windowStart.getTime() + (VISIBLE_DAYS - 1) * DAY_MS)
+  useEffect(() => {
+    const savedToken = localStorage.getItem(AUTH_STORAGE_KEY)
+    console.log('[auth] restoring token from localStorage:', savedToken ? 'found' : 'not found')
+
+    if (savedToken) {
+      setAuth({ token: savedToken })
+      if (window.location.pathname === '/') {
+        window.history.replaceState({}, '', '/dashboard')
+        console.log('[auth] restored session, redirected to /dashboard')
+      }
+      return
+    }
+
+    setIsLoading(false)
+  }, [])
+
+  const visibleDates = useMemo(() => {
+    if (calendarMode === 'month') {
+      return buildMonthGridDates(startOfMonth(windowStart))
+    }
+    return Array.from({ length: DEFAULT_VISIBLE_DAYS }, (_, index) => new Date(windowStart.getTime() + index * DAY_MS))
+  }, [calendarMode, windowStart])
+
+  const monthGridDates = visibleDates
+
+  const windowEnd = visibleDates[visibleDates.length - 1]
 
   const fetchTasks = async (): Promise<void> => {
-    const from = windowStart.toISOString().slice(0, 10)
-    const to = windowEnd.toISOString().slice(0, 10)
+    const from = dateKey(visibleDates[0])
+    const to = dateKey(windowEnd)
     const response = await apiFetch(`/tasks/calendar?date_from=${from}&date_to=${to}`)
     if (!response.ok) throw new Error('Не удалось загрузить задачи')
     setTasks((await response.json()) as Task[])
@@ -211,6 +242,10 @@ function App() {
     if (response.ok) setTags((await response.json()) as Tag[])
   }
 
+  const currentPeriodLabel = calendarMode === 'month'
+    ? monthLabel(windowStart)
+    : dateRangeLabel(visibleDates)
+
   useEffect(() => {
     if (!auth) {
       setMe(null)
@@ -221,18 +256,31 @@ function App() {
       try {
         setError(null)
         setIsLoading(true)
+        console.log('[auth] bootstrap started with token:', auth.token.slice(0, 12) + '...')
         const currentUser = await fetchMe()
         setMe(currentUser)
+        console.log('[auth] current user loaded:', currentUser)
         await Promise.all([fetchTasks(), loadUsers(currentUser.role), loadTags()])
+        if (window.location.pathname !== '/dashboard') {
+          window.history.replaceState({}, '', '/dashboard')
+          console.log('[auth] bootstrap completed, redirected to /dashboard')
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Ошибка загрузки'
+        console.error('[auth] bootstrap failed:', err)
         setError(message)
+        localStorage.removeItem(AUTH_STORAGE_KEY)
+        setAuth(null)
+        if (window.location.pathname !== '/') {
+          window.history.replaceState({}, '', '/')
+          console.log('[auth] bootstrap rolled back, redirected to /')
+        }
       } finally {
         setIsLoading(false)
       }
     }
     void bootstrap()
-  }, [auth, windowStart])
+  }, [auth, windowStart, calendarMode])
 
   const selectedTask = useMemo(
     () => tasks.find((task) => task.id === selectedTaskId) ?? null,
@@ -264,6 +312,7 @@ function App() {
   const handleLogin = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setError(null)
+    console.log('[auth] login submit started for user:', login)
     const body = new URLSearchParams()
     body.set('username', login)
     body.set('password', password)
@@ -272,12 +321,31 @@ function App() {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
     })
+
+    console.log('[auth] /auth/login response status:', response.status)
+
     if (!response.ok) {
-      setError('Неверный логин или пароль')
+      const errorPayload = await response.json().catch(() => null)
+      console.error('[auth] login failed payload:', errorPayload)
+      setError(errorPayload?.detail ?? 'Неверный логин или пароль')
       return
     }
-    const tokenPayload = (await response.json()) as { access_token: string }
+
+    const tokenPayload = (await response.json()) as { access_token?: string; token_type?: string }
+    console.log('[auth] login response payload:', tokenPayload)
+
+    if (!tokenPayload.access_token) {
+      console.error('[auth] access_token missing in response')
+      setError('Сервер не вернул access token')
+      return
+    }
+
+    localStorage.setItem(AUTH_STORAGE_KEY, tokenPayload.access_token)
+    console.log('[auth] token saved to localStorage:', localStorage.getItem(AUTH_STORAGE_KEY) ? 'ok' : 'failed')
+
     setAuth({ token: tokenPayload.access_token })
+    window.history.replaceState({}, '', '/dashboard')
+    console.log('[auth] redirect triggered to /dashboard')
   }
 
   const validateTaskRange = (startsAt: string, deadline: string) => {
@@ -294,7 +362,9 @@ function App() {
     if (!title.trim()) return
 
     try {
-      validateTaskRange(taskStartsAt, taskDeadline)
+      const startsAt = dateOnlyToStartsAt(taskStartsAt)
+      const deadline = dateOnlyToDeadline(taskDeadline)
+      validateTaskRange(startsAt, deadline)
       setError(null)
       const response = await apiFetch('/tasks', {
         method: 'POST',
@@ -302,8 +372,8 @@ function App() {
         body: JSON.stringify({
           title: title.trim(),
           description: description.trim(),
-          starts_at: taskStartsAt,
-          deadline: taskDeadline,
+          starts_at: startsAt,
+          deadline,
           priority: taskPriority,
           assigned_user_ids: taskAssigneeIds,
           tags: taskTagNames,
@@ -394,6 +464,12 @@ function App() {
 
   const createUser = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+
+    if (newUserPassword.length < USER_PASSWORD_MIN_LENGTH) {
+      setError(`Пароль должен содержать не менее ${USER_PASSWORD_MIN_LENGTH} символов`)
+      return
+    }
+
     const response = await apiFetch('/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -403,11 +479,28 @@ function App() {
         role: newUserRole,
       }),
     })
+
     if (!response.ok) {
-      const details = await response.json().catch(() => ({ detail: 'Не удалось создать пользователя' }))
-      setError(details.detail ?? 'Не удалось создать пользователя')
+      const details = (await response.json().catch(() => null)) as any
+      let message = 'Не удалось создать пользователя'
+      if (details) {
+        if (typeof details.detail === 'string') {
+          message = details.detail
+        } else if (Array.isArray(details.detail) && details.detail.length > 0) {
+          const passwordError = details.detail.find(
+            (item: any) => Array.isArray(item.loc) && item.loc.includes('password'),
+          )
+          if (passwordError && typeof passwordError.msg === 'string') {
+            message = `Пароль должен содержать не менее ${USER_PASSWORD_MIN_LENGTH} символов`
+          } else if (typeof details.detail[0]?.msg === 'string') {
+            message = details.detail[0].msg
+          }
+        }
+      }
+      setError(message)
       return
     }
+
     setNewUserLogin('')
     setNewUserPassword('')
     setNewUserRole('employee')
@@ -473,14 +566,63 @@ function App() {
     await loadTags()
   }
 
-  const shiftWindow = (days: number) => {
-    setWindowStart((prev) => new Date(prev.getTime() + days * DAY_MS))
+  const shiftWindow = (amount: number) => {
+    setWindowStart((prev) => {
+      if (calendarMode === 'month') {
+        return addMonths(prev, amount)
+      }
+      return new Date(prev.getTime() + amount * DAY_MS)
+    })
+  }
+
+  const goToToday = () => {
+    setWindowStart(calendarMode === 'month' ? startOfMonth(new Date()) : startOfWeek(new Date()))
+  }
+
+  const openTaskInWeekView = (taskId: number) => {
+    const task = tasks.find((item) => item.id === taskId)
+    if (task) {
+      const firstDay = toDateOnly(task.starts_at) ?? toDateOnly(task.deadline)
+      if (firstDay) {
+        setWindowStart(normalizeDate(firstDay))
+      }
+    }
+    setSelectedTaskId(taskId)
+    setCalendarMode('week')
   }
 
   const handleCalendarWheel = (event: WheelEvent<HTMLDivElement>) => {
+    if (calendarMode === 'month') return
     event.preventDefault()
     event.stopPropagation()
     shiftWindow(event.deltaY > 0 ? 1 : -1)
+  }
+
+  const handleTaskDrop = async (event: DragEvent<HTMLDivElement>, targetDate: Date) => {
+    event.preventDefault()
+    const taskId = Number(event.dataTransfer.getData('text/plain'))
+    if (!taskId) return
+
+    const task = tasks.find((item) => item.id === taskId)
+    if (!task) return
+
+    try {
+      setError(null)
+      const { starts_at, deadline } = clampTaskDuration(task, targetDate)
+      const response = await apiFetch(`/tasks/${taskId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ starts_at, deadline }),
+      })
+
+      if (!response.ok) {
+        const details = await response.json().catch(() => ({ detail: 'Не удалось переместить задачу' }))
+        throw new Error(details.detail ?? 'Не удалось переместить задачу')
+      }
+      await fetchTasks()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Не удалось переместить задачу')
+    }
   }
 
   const handleTimelineBodyWheel = (event: WheelEvent<HTMLDivElement>) => {
@@ -490,11 +632,6 @@ function App() {
   const toggleAssignee = (userId: number, setter: Dispatch<SetStateAction<number[]>>) => {
     setter((current) => (current.includes(userId) ? current.filter((id) => id !== userId) : [...current, userId]))
   }
-
-  const visibleDates = useMemo(
-    () => Array.from({ length: VISIBLE_DAYS }, (_, index) => new Date(windowStart.getTime() + index * DAY_MS)),
-    [windowStart],
-  )
 
   const employees = users.filter((user) => user.role === 'employee' && user.is_active)
 
@@ -511,10 +648,10 @@ function App() {
 
         const startIndex = Math.floor((startDate.getTime() - baseDate.getTime()) / DAY_MS)
         const endIndex = Math.floor((endDate.getTime() - baseDate.getTime()) / DAY_MS)
-        if (endIndex < 0 || startIndex > VISIBLE_DAYS - 1) return null
+        if (endIndex < 0 || startIndex > calendarVisibleDays - 1) return null
 
         const colStart = Math.max(0, startIndex)
-        const colEnd = Math.min(VISIBLE_DAYS - 1, endIndex)
+        const colEnd = Math.min(calendarVisibleDays - 1, endIndex)
         let row = 0
         while (laneEnds[row] !== undefined && colStart <= laneEnds[row]) row += 1
         laneEnds[row] = colEnd
@@ -557,11 +694,45 @@ function App() {
       <section className="workspace">
         <section className="calendar-zone">
           <header className="calendar-header">
-            <div>
-              <h1>Календарь задач</h1>
-              <p>
-                {visibleDates[0].toLocaleDateString('ru-RU')} - {visibleDates[VISIBLE_DAYS - 1].toLocaleDateString('ru-RU')}
-              </p>
+            <div className="calendar-title-block">
+              <div>
+                <h1>Календарь задач</h1>
+                <p>{currentPeriodLabel}</p>
+              </div>
+              <div className="calendar-toolbar">
+                <button type="button" className="calendar-nav-btn" onClick={() => shiftWindow(-1)}>
+                  ←
+                </button>
+                <button type="button" className="calendar-nav-btn calendar-nav-btn--primary" onClick={goToToday}>
+                  Сегодня
+                </button>
+                <button type="button" className="calendar-nav-btn" onClick={() => shiftWindow(1)}>
+                  →
+                </button>
+                <div className="view-switcher" role="tablist" aria-label="Режим календаря">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={calendarMode === 'week'}
+                    className={`view-switcher__btn ${calendarMode === 'week' ? 'view-switcher__btn--active' : ''}`}
+                    onClick={() => setCalendarMode('week')}
+                  >
+                    Неделя
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={calendarMode === 'month'}
+                    className={`view-switcher__btn ${calendarMode === 'month' ? 'view-switcher__btn--active' : ''}`}
+                    onClick={() => {
+                      setCalendarMode('month')
+                      setWindowStart((prev) => startOfMonth(prev))
+                    }}
+                  >
+                    Месяц
+                  </button>
+                </div>
+              </div>
             </div>
             <div className="calendar-meta">
               <p className="user-line">
@@ -574,59 +745,74 @@ function App() {
               )}
             </div>
           </header>
-          {error && <p className="message message--error">{error}</p>}
-          <div className="calendar-scroll">
-            <div className="timeline-shell">
-              <div className="timeline-header" onWheel={handleCalendarWheel}>
-                {visibleDates.map((day) => (
-                  <div className="timeline-day" key={day.toISOString()}>
-                    <strong>{day.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })}</strong>
-                    <span>{day.toLocaleDateString('ru-RU', { weekday: 'short' })}</span>
-                  </div>
-                ))}
-              </div>
-
-              <div className="timeline-body" onWheel={handleTimelineBodyWheel}>
-                <div className="timeline-board" style={{ gridTemplateRows: `repeat(${laneCount}, minmax(76px, 1fr))` }}>
+          <div
+            ref={calendarScrollRef}
+            className={`calendar-scroll calendar-scroll--${calendarMode}`}
+            title="Зажмите и перетащите для прокрутки"
+          >
+            {calendarMode === 'month' ? (
+              <MonthCalendar
+                gridDates={monthGridDates}
+                viewMonth={windowStart}
+                tasks={tasks}
+                selectedTaskId={selectedTaskId}
+                isLoading={isLoading}
+                onSelectTask={openTaskInWeekView}
+                onTaskDrop={handleTaskDrop}
+              />
+            ) : (
+              <div className="timeline-shell">
+                <div className="timeline-header" onWheel={handleCalendarWheel}>
                   {visibleDates.map((day) => (
-                    <div className="timeline-column" key={day.toISOString()} />
-                  ))}
-
-                  {calendarLanes.map((lane) => (
-                    <button
-                      key={lane.task.id}
-                      type="button"
-                      className={`timeline-task timeline-task--${lane.task.priority} ${selectedTaskId === lane.task.id ? 'timeline-task--selected' : ''}`}
-                      style={{
-                        gridColumn: `${lane.colStart} / ${lane.colEnd}`,
-                        gridRow: `${lane.row + 1}`,
-                      }}
-                      onClick={() => setSelectedTaskId(lane.task.id)}
-                    >
-                      <span className={`status-badge status-badge--${lane.task.status}`}>{STATUS_LABELS[lane.task.status]}</span>
-                      <span className={`priority-badge priority-badge--${lane.task.priority}`}>{PRIORITY_LABELS[lane.task.priority]}</span>
-                      <strong>{lane.task.title}</strong>
-                      <span>{formatDateTime(lane.task.starts_at)} {'->'} {formatDateTime(lane.task.deadline)}</span>
-                      {lane.task.tags.length > 0 && (
-                        <div className="timeline-tags">
-                          {lane.task.tags.slice(0, 3).map(tag => {
-                            const bgColor = tag.color || generateTagColor(tag.name)
-                            const textColor = getTextColorForBackground(bgColor)
-                            return (
-                              <span key={tag.id} className="tag-chip" style={{ backgroundColor: bgColor, color: textColor, fontSize: '10px', padding: '2px 4px' }}>
-                                {tag.name}
-                              </span>
-                            )
-                          })}
-                          {lane.task.tags.length > 3 && <span className="tag-chip" style={{ backgroundColor: '#6b7280', color: '#ffffff', fontSize: '10px', padding: '2px 4px' }}>+{lane.task.tags.length - 3}</span>}
-                        </div>
-                      )}
-                    <small>{lane.task.assigned_user_logins.join(', ') || 'Исполнители не назначены'}</small>
-                    </button>
+                    <div className="timeline-day" key={day.toISOString()}>
+                      <strong>{day.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })}</strong>
+                      <span>{day.toLocaleDateString('ru-RU', { weekday: 'short' })}</span>
+                    </div>
                   ))}
                 </div>
+
+                <div className="timeline-body" onWheel={handleTimelineBodyWheel}>
+                  <div className="timeline-board" style={{ gridTemplateRows: `repeat(${laneCount}, minmax(76px, 1fr))` }}>
+                    {visibleDates.map((day) => (
+                      <div className="timeline-column" key={day.toISOString()} />
+                    ))}
+
+                    {calendarLanes.map((lane) => (
+                      <button
+                        key={lane.task.id}
+                        type="button"
+                        className={`timeline-task timeline-task--${lane.task.priority} ${selectedTaskId === lane.task.id ? 'timeline-task--selected' : ''}`}
+                        style={{
+                          gridColumn: `${lane.colStart} / ${lane.colEnd}`,
+                          gridRow: `${lane.row + 1}`,
+                        }}
+                        onClick={() => setSelectedTaskId(lane.task.id)}
+                      >
+                        <span className={`status-badge status-badge--${lane.task.status}`}>{STATUS_LABELS[lane.task.status]}</span>
+                        <span className={`priority-badge priority-badge--${lane.task.priority}`}>{PRIORITY_LABELS[lane.task.priority]}</span>
+                        <strong>{lane.task.title}</strong>
+                        <span>{formatDateTime(lane.task.starts_at)} {'->'} {formatDateTime(lane.task.deadline)}</span>
+                        {lane.task.tags.length > 0 && (
+                          <div className="timeline-tags">
+                            {lane.task.tags.slice(0, 3).map(tag => {
+                              const bgColor = tag.color || generateTagColor(tag.name)
+                              const textColor = getTextColorForBackground(bgColor)
+                              return (
+                                <span key={tag.id} className="tag-chip" style={{ backgroundColor: bgColor, color: textColor, fontSize: '10px', padding: '2px 4px' }}>
+                                  {tag.name}
+                                </span>
+                              )
+                            })}
+                            {lane.task.tags.length > 3 && <span className="tag-chip" style={{ backgroundColor: '#6b7280', color: '#ffffff', fontSize: '10px', padding: '2px 4px' }}>+{lane.task.tags.length - 3}</span>}
+                          </div>
+                        )}
+                      <small>{lane.task.assigned_user_logins.join(', ') || 'Исполнители не назначены'}</small>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </section>
 
@@ -813,7 +999,14 @@ function App() {
                 <input value={newUserLogin} onChange={(e) => setNewUserLogin(e.target.value)} placeholder="Например, ivanov" required />
               </Field>
               <Field label="Пароль">
-                <input value={newUserPassword} onChange={(e) => setNewUserPassword(e.target.value)} placeholder="Введите пароль" required type="password" />
+                <input
+                  value={newUserPassword}
+                  onChange={(e) => setNewUserPassword(e.target.value)}
+                  placeholder="Введите пароль"
+                  required
+                  type="password"
+                />
+                <small>Минимум {USER_PASSWORD_MIN_LENGTH} символов</small>
               </Field>
               <Field label="Роль">
                 <select value={newUserRole} onChange={(e) => setNewUserRole(e.target.value as 'admin' | 'employee')}>
@@ -836,11 +1029,11 @@ function App() {
               <Field label="Описание">
                 <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Краткое описание задачи" />
               </Field>
-              <Field label="Дата и время начала">
-                <input value={taskStartsAt} onChange={(e) => setTaskStartsAt(e.target.value)} type="datetime-local" required />
+              <Field label="Дата начала">
+                <input value={taskStartsAt} onChange={(e) => setTaskStartsAt(e.target.value)} type="date" required />
               </Field>
               <Field label="Дедлайн">
-                <input value={taskDeadline} onChange={(e) => setTaskDeadline(e.target.value)} type="datetime-local" required />
+                <input value={taskDeadline} onChange={(e) => setTaskDeadline(e.target.value)} type="date" required />
               </Field>
               <Field label="Приоритет">
                 <select value={taskPriority} onChange={(e) => setTaskPriority(e.target.value as Task['priority'])}>

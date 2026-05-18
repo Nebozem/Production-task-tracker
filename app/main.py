@@ -18,7 +18,14 @@ app = FastAPI(title="Task Manager API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_origins=[
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -54,11 +61,15 @@ _ensure_default_admin()
 def _ensure_task_datetime_columns() -> None:
     inspector = inspect(engine)
     task_columns = {column["name"] for column in inspector.get_columns("tasks")}
+    tag_columns = {column["name"] for column in inspector.get_columns("tags")}
     table_names = set(inspector.get_table_names())
 
     with engine.begin() as connection:
         if "starts_at" not in task_columns:
             connection.execute(text("ALTER TABLE tasks ADD COLUMN starts_at DATETIME"))
+        if "color" not in tag_columns:
+            connection.execute(text("ALTER TABLE tags ADD COLUMN color VARCHAR(7) DEFAULT '#1f2937'"))
+            connection.execute(text("UPDATE tags SET color = '#1f2937' WHERE color IS NULL OR color = ''"))
         if "task_assignees" not in table_names:
             connection.execute(
                 text(
