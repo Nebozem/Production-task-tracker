@@ -35,6 +35,7 @@ docker compose down -v
 ### Доступ
 - Приложение: `http://localhost:8000`
 - Swagger API: `http://localhost:8000/docs`
+- Пароль от админки: 'admin123'
 
 ---
 
