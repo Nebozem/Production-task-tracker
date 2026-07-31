@@ -62,12 +62,15 @@ if not defined NPM_EXE (
     exit /b 1
 )
 
-cd /d "%APP_ROOT%frontend"
+echo npm found at %NPM_EXE%
+
+set "FRONTEND_DIR=%APP_ROOT%frontend"
+cd /d "%FRONTEND_DIR%"
 echo Installing frontend dependencies...
 if exist package-lock.json (
-    "%NPM_EXE%" ci
+    call "%NPM_EXE%" ci
 ) else (
-    "%NPM_EXE%" install
+    call "%NPM_EXE%" install
 )
 if errorlevel 1 (
     echo ERROR: Failed to install frontend dependencies.
@@ -75,13 +78,23 @@ if errorlevel 1 (
     exit /b 1
 )
 
+echo Frontend dependencies installed.
+
 echo Building frontend...
-"%NPM_EXE%" run build
+call "%NPM_EXE%" run build
 if errorlevel 1 (
     echo ERROR: Frontend build failed.
     pause
     exit /b 1
 )
+
+if not exist "%FRONTEND_DIR%\dist\index.html" (
+    echo ERROR: Frontend build completed but dist\index.html was not created.
+    pause
+    exit /b 1
+)
+
+echo Frontend built successfully.
 
 cd /d "%APP_ROOT%"
 set "SHORTCUT_PATH=%USERPROFILE%\Desktop\Task Tracker.lnk"
@@ -96,6 +109,7 @@ if not defined ICON_PATH (
 
 if exist "%SHORTCUT_PATH%" del "%SHORTCUT_PATH%"
 
+echo Creating desktop shortcut...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$wshell = New-Object -ComObject WScript.Shell; $shortcut = $wshell.CreateShortcut('%SHORTCUT_PATH%'); $shortcut.TargetPath = 'wscript.exe'; $shortcut.Arguments = '"%VBS_PATH%"'; $shortcut.WorkingDirectory = '%APP_ROOT%'; $shortcut.IconLocation = '%ICON_PATH%,0'; $shortcut.Save()"
 if errorlevel 1 (
     echo ERROR: Failed to create desktop shortcut.
@@ -106,6 +120,8 @@ if errorlevel 1 (
 echo.
 echo Installation completed successfully.
 echo Desktop shortcut created: "%SHORTCUT_PATH%"
-echo Run the application using the desktop shortcut.
+echo Starting the application now...
+start "Task Tracker" "%SystemRoot%\System32\wscript.exe" "%VBS_PATH%"
+echo Waiting for the app to open in your browser...
 echo If the browser does not open automatically, open http://127.0.0.1:8000
 pause
